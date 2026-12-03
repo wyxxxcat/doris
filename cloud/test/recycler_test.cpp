@@ -38,6 +38,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include "common/bvars.h"
 #include "common/config.h"
@@ -1594,6 +1595,180 @@ TEST(RecyclerTest, recycle_rowsets_only_marks_prepare_rowsets_as_recycled) {
     ASSERT_EQ(recycler.recycle_rowsets(), 0);
     EXPECT_EQ(marked_prepare_rowset_count.load(), 1);
     EXPECT_EQ(marked_non_prepare_rowset_count.load(), 0);
+}
+
+TEST(RecyclerTest, periodic_resubmit_recycles_marked_rowset_while_packed_files_run) {
+    using namespace std::chrono_literals;
+    RecyclePrepareRowsetConfigGuard config_guard(true);
+    const auto interval = std::exchange(config::recycle_interval_seconds, 1);
+    DORIS_CLOUD_DEFER { config::recycle_interval_seconds = interval; };
+
+    auto kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(kv->init(), 0);
+    const std::string resource = "periodic_resubmit";
+    auto instance = create_recycler_test_instance(resource);
+    put_instance_info(kv.get(), instance);
+    InstanceRecycler recycler(kv, instance, thread_group, std::make_shared<TxnLazyCommitter>(kv));
+    ASSERT_EQ(recycler.init(), 0);
+    auto accessor = recycler.accessor_map_.at(resource);
+    auto rowset = create_rowset(resource, 10002, 10001, 1, TabletSchemaCloudPB {});
+    rowset.set_end_version(1);
+    ASSERT_EQ(create_recycle_rowset(kv.get(), accessor.get(), rowset, RecycleRowsetPB::PREPARE,
+                                    false), 0);
+
+    std::promise<void> release_packed, deleting, release_delete, draining;
+    auto packed_gate = release_packed.get_future().share();
+    auto delete_gate = release_delete.get_future().share();
+    std::atomic_int rowset_scans = 0, deletions = 0;
+    auto* sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        sp->clear_all_call_backs();
+        sp->disable_processing();
+    };
+    sp->set_call_back("InstanceRecycler::register_recycle_task", [&](auto&& args) {
+        const auto& task = *try_any_cast<const std::string*>(args[0]);
+        if (task == "recycle_packed_files") packed_gate.wait();
+        if (task == "recycle_rowsets") ++rowset_scans;
+    });
+    sp->set_call_back("MockAccessor::delete_prefix", [&](auto&&) {
+        if (++deletions == 1) deleting.set_value();
+        delete_gate.wait();
+    });
+    sp->set_call_back("InstanceRecycler::recycle_normal_instance:drain",
+                      [&](auto&&) { draining.set_value(); });
+    sp->enable_processing();
+
+    auto round = std::async(std::launch::async, [&] { return recycler.do_recycle(); });
+    // Physical deletion can start only after the first scan marked the PREPARE rowset.
+    const auto deletion = deleting.get_future().wait_for(10s);
+    EXPECT_EQ(deletion, std::future_status::ready);
+    const auto path = segment_path(rowset.tablet_id(), rowset.rowset_id_v2(), 0);
+    if (deletion == std::future_status::ready) {
+        EXPECT_EQ(rowset_scans.load(), 2);
+        RecycleRowsetPB marked;
+        EXPECT_TRUE(get_recycle_rowset(kv.get(), rowset.tablet_id(), rowset.rowset_id_v2(), &marked));
+        EXPECT_TRUE(marked.rowset_meta().is_recycled());
+        EXPECT_EQ(accessor->exists(path), 0);
+    }
+    release_packed.set_value();
+    // The last first-pass group closes admission while the second rowset scan still owns work.
+    EXPECT_EQ(draining.get_future().wait_for(10s), std::future_status::ready);
+    if (deletion == std::future_status::ready) {
+        EXPECT_EQ(round.wait_for(0s), std::future_status::timeout);
+    }
+    release_delete.set_value();
+    EXPECT_EQ(round.get(), 0);
+    EXPECT_EQ(deletions.load(), 1);
+    EXPECT_EQ(count_recycle_rowsets(kv.get(), rowset.tablet_id()), 0);
+    EXPECT_EQ(accessor->exists(path), 1);
+}
+
+TEST(RecyclerTest, periodic_resubmit_detects_changed_instance_and_vault) {
+    auto kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(kv->init(), 0);
+    auto instance = create_recycler_test_instance("legacy");
+    instance.add_resource_ids("vault");
+    put_instance_info(kv.get(), instance);
+    StorageVaultPB vault;
+    vault.set_id("vault");
+    auto put_vault = [&](const std::string& name) {
+        vault.set_name(name);
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(storage_vault_key({instance.instance_id(), vault.id()}), vault.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    };
+    put_vault("original");
+    InstanceRecycler recycler(kv, instance, thread_group, std::make_shared<TxnLazyCommitter>(kv));
+    ASSERT_EQ(recycler.init(), 0);
+    EXPECT_EQ(recycler.check_recycle_metadata(), 0);
+    put_vault("updated");
+    EXPECT_EQ(recycler.check_recycle_metadata(), 1);
+    put_vault("original");
+    EXPECT_EQ(recycler.check_recycle_metadata(), 0);
+    instance.set_status(InstanceInfoPB::DELETED);
+    put_instance_info(kv.get(), instance);
+    EXPECT_EQ(recycler.check_recycle_metadata(), 1);
+    const auto key = instance_key({instance.instance_id()});
+    ASSERT_EQ(txn_remove(kv.get(), std::vector<std::string> {key}), 0);
+    EXPECT_EQ(recycler.check_recycle_metadata(), 1);
+}
+
+TEST(RecyclerTest, periodic_resubmit_retries_full_pool_and_drains_on_stop) {
+    using namespace std::chrono_literals;
+    const auto interval = std::exchange(config::recycle_interval_seconds, 1);
+    DORIS_CLOUD_DEFER { config::recycle_interval_seconds = interval; };
+    auto kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(kv->init(), 0);
+    auto instance = create_recycler_test_instance("full_pool");
+    put_instance_info(kv.get(), instance);
+    auto pool = std::make_shared<SimpleThreadPool>(2);
+    pool->start();
+    auto pools = thread_group;
+    pools.group_recycle_function_pool = pool;
+    InstanceRecycler recycler(kv, instance, pools, std::make_shared<TxnLazyCommitter>(kv));
+    ASSERT_EQ(recycler.init(), 0);
+
+    std::promise<void> release_packed, release_worker, worker_busy, draining;
+    auto packed_gate = release_packed.get_future().share();
+    auto worker_gate = release_worker.get_future().share();
+    int checks = 0;
+    auto* sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        sp->clear_all_call_backs();
+        sp->disable_processing();
+    };
+    sp->set_call_back("InstanceRecycler::register_recycle_task", [&](auto&& args) {
+        if (*try_any_cast<const std::string*>(args[0]) == "recycle_packed_files") packed_gate.wait();
+    });
+    sp->set_call_back("InstanceRecycler::check_recycle_metadata", [&](auto&&) {
+        if (++checks == 1) {
+            // The packed scan holds one worker. Occupy the other and fill its shared queue.
+            ASSERT_EQ(pool->submit([&worker_busy, worker_gate] {
+                worker_busy.set_value();
+                worker_gate.wait();
+            }), 0);
+            worker_busy.get_future().wait();
+            for (size_t i = 0; i < pool->size() * 2; ++i) {
+                EXPECT_EQ(pool->submit_with_timeout([] {}, 0), 0);
+            }
+            EXPECT_EQ(pool->submit_with_timeout([] {}, 0), -2);
+        } else if (checks == 2) {
+            recycler.stop();
+        }
+    });
+    sp->set_call_back("InstanceRecycler::recycle_normal_instance:drain",
+                      [&](auto&&) { draining.set_value(); });
+    sp->enable_processing();
+    auto round = std::async(std::launch::async, [&] { return recycler.do_recycle(); });
+    EXPECT_EQ(draining.get_future().wait_for(10s), std::future_status::ready);
+    EXPECT_EQ(round.wait_for(0s), std::future_status::timeout);
+    release_worker.set_value();
+    release_packed.set_value();
+    EXPECT_NE(round.get(), 0);
+    EXPECT_EQ(pool->stop(), 0);
+    EXPECT_EQ(checks, 2);
+}
+
+TEST(RecyclerTest, periodic_resubmit_starts_with_fresh_lookup_caches) {
+    auto kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(kv->init(), 0);
+    InstanceRecycler first(kv, create_recycler_test_instance("cache"), thread_group,
+                           std::make_shared<TxnLazyCommitter>(kv));
+    ASSERT_EQ(first.init(), 0);
+    constexpr int64_t tablet = 123, index = 234, partition = 345;
+    first.recycled_tablets_.insert(tablet);
+    first.partition_mow_cache.emplace(partition, false);
+    InstanceRecycler::InvertedIndexInfo ids;
+    first.inverted_index_id_cache_->insert(index, 1, ids);
+
+    InstanceRecycler next(first);
+    EXPECT_FALSE(next.is_tablet_recycled(tablet));
+    EXPECT_EQ(next.may_have_versioned_delete_bitmap(partition, tablet), 1);
+    EXPECT_EQ(next.inverted_index_id_cache_->get(index, 1, ids), 1);
+    EXPECT_TRUE(first.is_tablet_recycled(tablet));
+    EXPECT_EQ(first.may_have_versioned_delete_bitmap(partition, tablet), 0);
+    EXPECT_EQ(first.inverted_index_id_cache_->get(index, 1, ids), 0);
 }
 
 TEST(RecyclerTest, recycle_prepare_rowset_aborts_before_delete) {

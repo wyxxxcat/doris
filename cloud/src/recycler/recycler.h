@@ -28,6 +28,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -315,8 +316,8 @@ public:
     // returns 0 for success otherwise error
     int init();
 
-    void stop() { stopped_.store(true, std::memory_order_release); }
-    bool stopped() const { return stopped_.load(std::memory_order_acquire); }
+    void stop();
+    bool stopped() const { return round_->stopped.load(std::memory_order_acquire); }
 
     // returns 0 for success otherwise error
     int do_recycle();
@@ -702,13 +703,34 @@ private:
                                         RecyclerMetricsContext* metrics_context);
 
 private:
-    std::atomic_bool stopped_ {false};
+    using AccessorMap = std::unordered_map<std::string, std::shared_ptr<StorageVaultAccessor>>;
+    // All batches of a NORMAL job use the same initialized storage, stop signal and metrics.
+    struct RecycleRound {
+        explicit RecycleRound(const InstanceInfoPB& info) : instance(info) {}
+        const InstanceInfoPB instance;
+        AccessorMap accessors;
+        std::vector<std::pair<std::string, std::string>> vault_records;
+        std::atomic_bool stopped {false};
+        std::mutex mutex;
+        std::condition_variable progress;
+        std::map<std::string, int64_t> running_tasks;
+        TabletRecyclerMetricsContext tablet_metrics;
+        SegmentRecyclerMetricsContext segment_metrics;
+    };
+
+    // A supplemental batch shares the job while keeping its own lookup caches.
+    explicit InstanceRecycler(const InstanceRecycler& source);
+    int recycle_normal_instance();
+    // Returns 0 for a matching snapshot, 1 for changed or removed metadata, and -1 on read error.
+    int check_recycle_metadata();
+
+    const std::shared_ptr<RecycleRound> round_;
     std::shared_ptr<TxnKv> txn_kv_;
     std::string instance_id_;
-    InstanceInfoPB instance_info_;
+    const InstanceInfoPB& instance_info_ = round_->instance;
 
     // TODO(plat1ko): Add new accessor to map in runtime for new created storage vaults
-    std::unordered_map<std::string, std::shared_ptr<StorageVaultAccessor>> accessor_map_;
+    AccessorMap& accessor_map_ = round_->accessors;
     using InvertedIndexInfo =
             std::pair<InvertedIndexStorageFormatPB, std::vector<std::pair<int64_t, std::string>>>;
 
@@ -719,10 +741,6 @@ private:
     // Store recycled tablets, we can skip deleting rowset data of these tablets because these data has already been deleted.
     std::unordered_set<int64_t> recycled_tablets_;
 
-    std::mutex recycle_tasks_mutex;
-    // <task_name, start_time>>
-    std::map<std::string, int64_t> running_recycle_tasks;
-
     RecyclerThreadPoolGroup _thread_pool_group;
 
     std::shared_ptr<TxnLazyCommitter> txn_lazy_committer_;
@@ -730,8 +748,8 @@ private:
     std::shared_ptr<DeleteBitmapLockWhiteList> delete_bitmap_lock_white_list_;
     std::shared_ptr<ResourceManager> resource_mgr_;
 
-    TabletRecyclerMetricsContext tablet_metrics_context_;
-    SegmentRecyclerMetricsContext segment_metrics_context_;
+    TabletRecyclerMetricsContext& tablet_metrics_context_ = round_->tablet_metrics;
+    SegmentRecyclerMetricsContext& segment_metrics_context_ = round_->segment_metrics;
 
     // Data tablets in the same partition have the same MoW setting. Cache both true and false so
     // subsequent rowsets can avoid reading the tablet index and tablet meta. Changelog tablets

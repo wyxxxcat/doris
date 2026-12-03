@@ -24,9 +24,11 @@
 #include <bvar/status.h>
 #include <gen_cpp/cloud.pb.h>
 #include <gen_cpp/olap_file.pb.h>
+#include <google/protobuf/util/message_differencer.h>
 
 #include <algorithm>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -34,6 +36,7 @@
 #include <deque>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -379,7 +382,7 @@ void Recycler::recycle_callback() {
             pending_instance_queue_.pop_front();
             pending_instance_set_.erase(instance.instance_id());
         }
-        auto& instance_id = instance.instance_id();
+        const auto instance_id = instance.instance_id();
         {
             std::lock_guard lock(mtx_);
             // skip instance in recycling
@@ -389,6 +392,15 @@ void Recycler::recycle_callback() {
         if (!config::enable_recycler) {
             LOG(WARNING) << "Skip recycle instance_id=" << instance_id
                          << " since enable_recycler is false";
+            continue;
+        }
+        // The scanner may have queued this instance before the preceding long job ended.
+        auto [code, msg] = txn_lazy_committer_->resource_manager()->get_instance(nullptr, instance_id,
+                                                                                 &instance);
+        if (code != TxnErrorCode::TXN_OK) {
+            LOG_WARNING("failed to refresh queued instance")
+                    .tag("instance_id", instance_id)
+                    .tag("reason", msg);
             continue;
         }
         auto instance_recycler = std::make_shared<InstanceRecycler>(
@@ -680,9 +692,9 @@ private:
 InstanceRecycler::InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const InstanceInfoPB& instance,
                                    RecyclerThreadPoolGroup thread_pool_group,
                                    std::shared_ptr<TxnLazyCommitter> txn_lazy_committer)
-        : txn_kv_(std::move(txn_kv)),
+        : round_(std::make_shared<RecycleRound>(instance)),
+          txn_kv_(std::move(txn_kv)),
           instance_id_(instance.instance_id()),
-          instance_info_(instance),
           inverted_index_id_cache_(std::make_unique<InvertedIndexIdCache>(instance_id_, txn_kv_)),
           _thread_pool_group(std::move(thread_pool_group)),
           txn_lazy_committer_(std::move(txn_lazy_committer)),
@@ -699,6 +711,23 @@ InstanceRecycler::InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const Instance
 };
 
 InstanceRecycler::~InstanceRecycler() = default;
+
+InstanceRecycler::InstanceRecycler(const InstanceRecycler& source)
+        : round_(source.round_),
+          txn_kv_(source.txn_kv_),
+          instance_id_(source.instance_id_),
+          inverted_index_id_cache_(std::make_unique<InvertedIndexIdCache>(instance_id_, txn_kv_)),
+          _thread_pool_group(source._thread_pool_group),
+          txn_lazy_committer_(source.txn_lazy_committer_),
+          snapshot_manager_(source.snapshot_manager_),
+          delete_bitmap_lock_white_list_(source.delete_bitmap_lock_white_list_),
+          resource_mgr_(source.resource_mgr_) {}
+
+void InstanceRecycler::stop() {
+    std::lock_guard lock(round_->mutex);
+    round_->stopped.store(true, std::memory_order_release);
+    round_->progress.notify_all();
+}
 
 int InstanceRecycler::init_obj_store_accessors() {
     for (const auto& obj_info : instance_info_.obj_info()) {
@@ -730,6 +759,7 @@ int InstanceRecycler::init_storage_vault_accessors() {
         return 0;
     }
 
+    round_->vault_records.clear();
     FullRangeGetOptions opts(txn_kv_);
     opts.prefetch = true;
     auto it = txn_kv_->full_range_get(storage_vault_key({instance_id_, ""}),
@@ -741,6 +771,9 @@ int InstanceRecycler::init_storage_vault_accessors() {
         if (!vault.ParseFromArray(v.data(), v.size())) {
             LOG(WARNING) << "malformed storage vault, unable to deserialize key=" << hex(k);
             return -1;
+        }
+        if (instance_info_.status() == InstanceInfoPB::NORMAL) {
+            round_->vault_records.emplace_back(k, v);
         }
         std::string recycler_storage_vault_white_list = accumulate(
                 config::recycler_storage_vault_white_list.begin(),
@@ -836,19 +869,160 @@ int InstanceRecycler::init() {
     return init_storage_vault_accessors();
 }
 
-template <typename... Func>
-auto task_wrapper(Func... funcs) -> std::function<int()> {
-    return [funcs...]() {
-        return [](std::initializer_list<int> ret_vals) {
-            int i = 0;
-            for (int ret : ret_vals) {
-                if (ret != 0) {
-                    i = ret;
+int InstanceRecycler::check_recycle_metadata() {
+    TEST_SYNC_POINT("InstanceRecycler::check_recycle_metadata");
+    std::unique_ptr<Transaction> read_txn;
+    if (auto err = txn_kv_->create_txn(&read_txn); err != TxnErrorCode::TXN_OK) {
+        LOG_WARNING("failed to create recycler metadata transaction")
+                .tag("instance_id", instance_id_)
+                .tag("err", err);
+        return -1;
+    }
+    std::shared_ptr<Transaction> txn(std::move(read_txn));
+    InstanceInfoPB current;
+    auto [code, msg] = resource_mgr_->get_instance(txn, instance_id_, &current);
+    if (code == TxnErrorCode::TXN_KEY_NOT_FOUND) return 1;
+    if (code != TxnErrorCode::TXN_OK) {
+        LOG_WARNING("failed to read instance before resubmission")
+                .tag("instance_id", instance_id_)
+                .tag("reason", msg);
+        return -1;
+    }
+    if (!google::protobuf::util::MessageDifferencer::Equals(current, instance_info_)) return 1;
+    if (instance_info_.resource_ids().empty()) return 0;
+
+    // A vault can change in place without changing the instance's resource IDs.
+    auto vaults = txn->full_range_get(storage_vault_key({instance_id_, ""}),
+                                     storage_vault_key({instance_id_, "\xff"}));
+    auto expected = round_->vault_records.begin();
+    const auto end = round_->vault_records.end();
+    for (auto kv = vaults->next(); kv; kv = vaults->next()) {
+        if (expected == end || expected->first != kv->first || expected->second != kv->second) {
+            return 1;
+        }
+        ++expected;
+    }
+    if (!vaults->is_valid()) {
+        LOG_WARNING("failed to read vaults before resubmission")
+                .tag("instance_id", instance_id_)
+                .tag("err", vaults->error_code());
+        return -1;
+    }
+    return expected == end ? 0 : 1;
+}
+
+int InstanceRecycler::recycle_normal_instance() {
+    using R = InstanceRecycler;
+    using Task = int (R::*)();
+    static const std::initializer_list<Task> groups[] = {
+            {&R::recycle_cluster_snapshots},
+            {&R::recycle_operation_logs},
+            // Dropped indexes and partitions may contain the same tablets.
+            {&R::recycle_indexes, &R::recycle_partitions},
+            {&R::recycle_tmp_rowsets},
+            {&R::recycle_rowsets},
+            {&R::recycle_packed_files},
+            {&R::abort_timeout_txn, &R::recycle_expired_txn_label},
+            {&R::recycle_copy_jobs},
+            {&R::recycle_stage},
+            {&R::recycle_expired_stage_objects},
+            {&R::recycle_versions},
+            {&R::recycle_restore_jobs},
+    };
+
+    auto& pool = *_thread_pool_group.group_recycle_function_pool;
+    constexpr size_t count = std::size(groups);
+    std::bitset<count> first_done, repeat_in_flight;
+    size_t first_submitted = 0;
+    int group_error = 0;
+    int metadata_result = 0;
+    auto make_task = [&](size_t i, std::shared_ptr<InstanceRecycler> batch) {
+        return [&, i, batch = std::move(batch)] {
+            int result = -1;
+            DORIS_CLOUD_DEFER {
+                std::lock_guard done(round_->mutex);
+                if (batch) {
+                    repeat_in_flight.reset(i);
+                } else {
+                    first_done.set(i);
+                }
+                if (result != 0 && group_error == 0) group_error = result;
+                round_->progress.notify_one();
+            };
+            {
+                std::lock_guard start(round_->mutex);
+                if (group_error != 0 || stopped()) return;
+            }
+            auto& recycler = batch ? *batch : *this;
+            int group_result = 0;
+            for (auto task : groups[i]) {
+                if (int ret = (recycler.*task)(); ret != 0) group_result = ret;
+            }
+            result = group_result;
+        };
+    };
+    {
+        // Callbacks borrow this stack. Drain every accepted task, including on an early exit.
+        DORIS_CLOUD_DEFER {
+            TEST_SYNC_POINT("InstanceRecycler::recycle_normal_instance:drain");
+            std::unique_lock lock(round_->mutex);
+            round_->progress.wait(lock, [&] {
+                return first_done.count() == first_submitted && repeat_in_flight.none();
+            });
+        };
+        const auto start = steady_clock::now();
+        // The initial submissions may block on a full queue. Workers need the mutex to finish.
+        for (; first_submitted < count; ++first_submitted) {
+            if (int ret = pool.submit(make_task(first_submitted, nullptr)); ret != 0) {
+                std::lock_guard lock(round_->mutex);
+                group_error = ret;
+                break;
+            }
+        }
+        size_t next_group = 0;
+        auto last_submission = start;
+        std::unique_lock lock(round_->mutex);
+        auto closed = [&] { return first_done.all() || group_error != 0 || stopped(); };
+        while (!closed() && config::enable_recycler) {
+            const auto interval = seconds(config::recycle_interval_seconds);
+            if (interval <= seconds::zero() ||
+                round_->progress.wait_until(lock, last_submission + interval, closed)) {
+                break;
+            }
+            if (!config::enable_recycler) break;
+            if ((first_done & ~repeat_in_flight).any()) {
+                lock.unlock();
+                const int checked = check_recycle_metadata();
+                lock.lock();
+                if (closed() || !config::enable_recycler) break;
+                if (checked != 0) {
+                    metadata_result = checked;
+                    if (checked > 0) {
+                        LOG_INFO("stop recycler resubmissions after instance or vault change")
+                                .tag("instance_id", instance_id_);
+                    }
+                    break;
+                }
+                auto batch = std::shared_ptr<InstanceRecycler>(new InstanceRecycler(*this));
+                for (size_t n = 0; n < count; ++n) {
+                    if (first_done[next_group] && !repeat_in_flight[next_group]) {
+                        // Serialize admission with the last first-pass completion. A full pool
+                        // leaves this group at the front of the next interval.
+                        int ret = pool.submit_with_timeout(make_task(next_group, batch), 0);
+                        if (ret != 0) {
+                            if (ret != -2) group_error = ret;
+                            break;
+                        }
+                        repeat_in_flight.set(next_group);
+                    }
+                    next_group = (next_group + 1) % count;
                 }
             }
-            return i;
-        }({funcs()...});
-    };
+            last_submission = steady_clock::now();
+        }
+    }
+    if (group_error != 0) return group_error;
+    return stopped() || metadata_result < 0 ? -1 : 0;
 }
 
 int InstanceRecycler::do_recycle() {
@@ -866,41 +1040,7 @@ int InstanceRecycler::do_recycle() {
         }
         return recycle_deleted_instance();
     } else if (instance_info_.status() == InstanceInfoPB::NORMAL) {
-        SyncExecutor<int> sync_executor(_thread_pool_group.group_recycle_function_pool,
-                                        fmt::format("instance id {}", instance_id_),
-                                        [](int r) { return r != 0; });
-        sync_executor
-                .add(task_wrapper(
-                        [this]() { return InstanceRecycler::recycle_cluster_snapshots(); }))
-                .add(task_wrapper([this]() { return InstanceRecycler::recycle_operation_logs(); }))
-                .add(task_wrapper( // dropped table and dropped partition need to be recycled in series
-                                   // becase they may both recycle the same set of tablets
-                        // recycle dropped table or idexes(mv, rollup)
-                        [this]() -> int { return InstanceRecycler::recycle_indexes(); },
-                        // recycle dropped partitions
-                        [this]() -> int { return InstanceRecycler::recycle_partitions(); }))
-                .add(task_wrapper(
-                        [this]() -> int { return InstanceRecycler::recycle_tmp_rowsets(); }))
-                .add(task_wrapper([this]() -> int { return InstanceRecycler::recycle_rowsets(); }))
-                .add(task_wrapper(
-                        [this]() -> int { return InstanceRecycler::recycle_packed_files(); }))
-                .add(task_wrapper(
-                        [this]() { return InstanceRecycler::abort_timeout_txn(); },
-                        [this]() { return InstanceRecycler::recycle_expired_txn_label(); }))
-                .add(task_wrapper([this]() { return InstanceRecycler::recycle_copy_jobs(); }))
-                .add(task_wrapper([this]() { return InstanceRecycler::recycle_stage(); }))
-                .add(task_wrapper(
-                        [this]() { return InstanceRecycler::recycle_expired_stage_objects(); }))
-                .add(task_wrapper([this]() { return InstanceRecycler::recycle_versions(); }))
-                .add(task_wrapper([this]() { return InstanceRecycler::recycle_restore_jobs(); }));
-        bool finished = true;
-        std::vector<int> rets = sync_executor.when_all(&finished);
-        for (int ret : rets) {
-            if (ret != 0) {
-                return ret;
-            }
-        }
-        return finished ? 0 : -1;
+        return recycle_normal_instance();
     } else {
         LOG(WARNING) << "invalid instance status: " << instance_info_.status()
                      << " instance_id=" << instance_id_;
@@ -7899,21 +8039,22 @@ int InstanceRecycler::recycle_expired_stage_objects() {
 }
 
 void InstanceRecycler::register_recycle_task(const std::string& task_name, int64_t start_time) {
-    std::lock_guard lock(recycle_tasks_mutex);
-    running_recycle_tasks[task_name] = start_time;
+    TEST_SYNC_POINT_CALLBACK("InstanceRecycler::register_recycle_task", &task_name);
+    std::lock_guard lock(round_->mutex);
+    round_->running_tasks[task_name] = start_time;
 }
 
 void InstanceRecycler::unregister_recycle_task(const std::string& task_name) {
-    std::lock_guard lock(recycle_tasks_mutex);
-    DCHECK(running_recycle_tasks[task_name] > 0);
-    running_recycle_tasks.erase(task_name);
+    std::lock_guard lock(round_->mutex);
+    DCHECK(round_->running_tasks[task_name] > 0);
+    round_->running_tasks.erase(task_name);
 }
 
 bool InstanceRecycler::check_recycle_tasks() {
     std::map<std::string, int64_t> tmp_running_recycle_tasks;
     {
-        std::lock_guard lock(recycle_tasks_mutex);
-        tmp_running_recycle_tasks = running_recycle_tasks;
+        std::lock_guard lock(round_->mutex);
+        tmp_running_recycle_tasks = round_->running_tasks;
     }
 
     bool found = false;
