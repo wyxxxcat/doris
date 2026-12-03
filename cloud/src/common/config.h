@@ -97,6 +97,8 @@ CONF_String(custom_conf_path, "");
 
 // recycler config
 CONF_mInt64(recycle_interval_seconds, "3600");
+// Periodically resubmit idle recycle tasks during a long-running instance recycle round
+CONF_mBool(enable_recycler_resubmit_tasl, "true");
 CONF_mInt64(retention_seconds, "259200"); // 72h, global retention time
 CONF_mInt64(packed_file_correction_delay_seconds,
             "259200"); // seconds to wait before correcting packed files

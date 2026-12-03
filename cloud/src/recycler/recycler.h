@@ -480,6 +480,21 @@ private:
     // returns 0 for success otherwise error
     int remove_instance_key();
 
+    struct RecycleTaskState;
+
+    // Submit task `idx` to `group_recycle_function_pool`.
+    // Caller must mark `running[idx]` and increment `active_tasks` before calling.
+    void submit_recycle_task(RecycleTaskState& state, size_t idx);
+
+    // Resubmit idle tasks while round-1 tasks are still running and metadata is unchanged.
+    void resubmit_idle_recycle_tasks(RecycleTaskState& state);
+
+    // Return true if InstanceInfoPB has changed since this round started (or cannot be read).
+    bool has_instance_metadata_changed();
+
+    // Clear append-only in-memory caches so memory does not grow across resubmissions.
+    void clear_runtime_caches();
+
     // returns 0 for success otherwise error
     int init_obj_store_accessors();
 

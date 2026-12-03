@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -35,6 +36,7 @@
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -45,6 +47,7 @@
 #include <unordered_set>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "common/defer.h"
 #include "common/stopwatch.h"
@@ -657,6 +660,12 @@ public:
         }
     }
 
+    void clear() {
+        std::lock_guard lock(mtx_);
+        std::unordered_map<Key, InvertedIndexInfo, HashOfKey>().swap(inverted_index_id_map_);
+        std::unordered_set<Key, HashOfKey>().swap(schemas_without_inverted_index_);
+    }
+
 private:
     std::string instance_id_;
     std::shared_ptr<TxnKv> txn_kv_;
@@ -851,6 +860,144 @@ auto task_wrapper(Func... funcs) -> std::function<int()> {
     };
 }
 
+// Re-read InstanceInfoPB from KV and compare its serialized bytes with `instance_info_`.
+// Returns true on read/serialize error so we conservatively stop resubmitting tasks.
+bool InstanceRecycler::has_instance_metadata_changed() {
+    std::unique_ptr<Transaction> txn;
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
+    if (err != TxnErrorCode::TXN_OK) {
+        LOG_WARNING("failed to create txn when checking instance metadata change")
+                .tag("instance_id", instance_id_)
+                .tag("err", err);
+        return true;
+    }
+
+    std::string latest_val;
+    err = txn->get(instance_key({instance_id_}), &latest_val, true);
+    if (err != TxnErrorCode::TXN_OK) {
+        LOG_WARNING("failed to get instance info when checking metadata change")
+                .tag("instance_id", instance_id_)
+                .tag("err", err);
+        return true;
+    }
+
+    std::string current_val;
+    if (!instance_info_.SerializeToString(&current_val)) {
+        LOG_WARNING("failed to serialize InstanceInfoPB when checking metadata change")
+                .tag("instance_id", instance_id_);
+        return true;
+    }
+
+    if (current_val != latest_val) {
+        LOG_WARNING("instance metadata changed during recycle, stop resubmitting tasks")
+                .tag("instance_id", instance_id_);
+        return true;
+    }
+    return false;
+}
+
+// Clear append-only caches on InstanceRecycler before resubmitting tasks in a long round.
+// Safe to run concurrently with in-flight slow tasks (a cache miss just falls back to KV/S3).
+void InstanceRecycler::clear_runtime_caches() {
+    DCHECK(inverted_index_id_cache_ != nullptr);
+    inverted_index_id_cache_->clear();
+    {
+        std::lock_guard lock(recycled_tablets_mtx_);
+        std::unordered_set<int64_t>().swap(recycled_tablets_);
+    }
+    {
+        std::lock_guard lock(partition_mow_cache_mutex);
+        partition_mow_cache.clear();
+    }
+    LOG_INFO("clear instance recycler runtime caches before resubmitting tasks")
+            .tag("instance_id", instance_id_);
+}
+
+// In-memory state shared between do_recycle() and worker tasks during one recycle round.
+// All mutable fields below are protected by `mtx` once tasks are submitted.
+struct InstanceRecycler::RecycleTaskState {
+    std::vector<std::function<int()>> funcs;
+    std::vector<bool> first_round_done; // Whether each task has finished its first run.
+    std::vector<bool> running;          // Whether each task is currently queued or running.
+    std::mutex mtx;
+    std::condition_variable cv;
+    size_t first_round_remaining = 0;  // Number of tasks that have not finished round 1 yet.
+    size_t active_tasks = 0;           // Total in-flight tasks (first round + resubmitted).
+    bool resubmission_stopped = false; // Set to true once no more resubmissions are allowed.
+    int error_ret = 0;                 // First non-zero return code seen across all runs.
+};
+
+void InstanceRecycler::submit_recycle_task(RecycleTaskState& state, size_t idx) {
+    int submit_ret = _thread_pool_group.group_recycle_function_pool->submit([this, &state, idx]() {
+        int ret = 0;
+        DORIS_CLOUD_DEFER {
+            std::lock_guard lock(state.mtx);
+            state.running[idx] = false;
+            --state.active_tasks;
+            if (!state.first_round_done[idx]) {
+                state.first_round_done[idx] = true;
+                // Stop further resubmissions once every task has completed at least once.
+                if (--state.first_round_remaining == 0) {
+                    state.resubmission_stopped = true;
+                }
+            }
+            if (ret != 0 && state.error_ret == 0) {
+                state.error_ret = ret;
+            }
+            // Notify while holding `mtx` so `do_recycle()` cannot destroy `state` too early.
+            state.cv.notify_one();
+        };
+
+        if (stopped()) {
+            ret = -1;
+            return;
+        }
+        ret = state.funcs[idx]();
+    });
+    CHECK(submit_ret == 0);
+}
+
+void InstanceRecycler::resubmit_idle_recycle_tasks(RecycleTaskState& state) {
+    // Check KV metadata outside `state.mtx` to avoid holding the lock during I/O.
+    // If metadata changed, stop resubmitting and let the next recycle round load the new snapshot.
+    if (stopped() || has_instance_metadata_changed()) {
+        std::lock_guard lock(state.mtx);
+        state.resubmission_stopped = true;
+        return;
+    }
+
+    // Re-check under lock (the last first-round task may have finished during the KV check)
+    // and mark idle tasks as running before releasing the lock.
+    std::vector<size_t> to_submit;
+    {
+        std::lock_guard lock(state.mtx);
+        if (state.resubmission_stopped || state.first_round_remaining == 0 || stopped()) {
+            state.resubmission_stopped = true;
+            return;
+        }
+        to_submit.reserve(state.funcs.size());
+        for (size_t i = 0; i < state.funcs.size(); ++i) {
+            if (!state.running[i]) {
+                state.running[i] = true;
+                ++state.active_tasks;
+                to_submit.push_back(i);
+            }
+        }
+    }
+    if (to_submit.empty()) {
+        return;
+    }
+
+    // Clear caches and submit tasks outside `state.mtx`.
+    clear_runtime_caches();
+    for (size_t idx : to_submit) {
+        submit_recycle_task(state, idx);
+    }
+    LOG_INFO("resubmitted idle recycle tasks during slow round")
+            .tag("instance_id", instance_id_)
+            .tag("resubmitted_count", to_submit.size());
+}
+
 int InstanceRecycler::do_recycle() {
     TEST_SYNC_POINT("InstanceRecycler.do_recycle");
     tablet_metrics_context_.reset();
@@ -866,41 +1013,66 @@ int InstanceRecycler::do_recycle() {
         }
         return recycle_deleted_instance();
     } else if (instance_info_.status() == InstanceInfoPB::NORMAL) {
-        SyncExecutor<int> sync_executor(_thread_pool_group.group_recycle_function_pool,
-                                        fmt::format("instance id {}", instance_id_),
-                                        [](int r) { return r != 0; });
-        sync_executor
-                .add(task_wrapper(
-                        [this]() { return InstanceRecycler::recycle_cluster_snapshots(); }))
-                .add(task_wrapper([this]() { return InstanceRecycler::recycle_operation_logs(); }))
-                .add(task_wrapper( // dropped table and dropped partition need to be recycled in series
-                                   // becase they may both recycle the same set of tablets
-                        // recycle dropped table or idexes(mv, rollup)
+        RecycleTaskState state;
+        state.funcs = {
+                task_wrapper([this]() { return InstanceRecycler::recycle_cluster_snapshots(); }),
+                task_wrapper([this]() { return InstanceRecycler::recycle_operation_logs(); }),
+                task_wrapper( // dropped table and dropped partition need to be recycled in series
+                              // because they may both recycle the same set of tablets
+                        // recycle dropped table or indexes(mv, rollup)
                         [this]() -> int { return InstanceRecycler::recycle_indexes(); },
                         // recycle dropped partitions
-                        [this]() -> int { return InstanceRecycler::recycle_partitions(); }))
-                .add(task_wrapper(
-                        [this]() -> int { return InstanceRecycler::recycle_tmp_rowsets(); }))
-                .add(task_wrapper([this]() -> int { return InstanceRecycler::recycle_rowsets(); }))
-                .add(task_wrapper(
-                        [this]() -> int { return InstanceRecycler::recycle_packed_files(); }))
-                .add(task_wrapper(
-                        [this]() { return InstanceRecycler::abort_timeout_txn(); },
-                        [this]() { return InstanceRecycler::recycle_expired_txn_label(); }))
-                .add(task_wrapper([this]() { return InstanceRecycler::recycle_copy_jobs(); }))
-                .add(task_wrapper([this]() { return InstanceRecycler::recycle_stage(); }))
-                .add(task_wrapper(
-                        [this]() { return InstanceRecycler::recycle_expired_stage_objects(); }))
-                .add(task_wrapper([this]() { return InstanceRecycler::recycle_versions(); }))
-                .add(task_wrapper([this]() { return InstanceRecycler::recycle_restore_jobs(); }));
-        bool finished = true;
-        std::vector<int> rets = sync_executor.when_all(&finished);
-        for (int ret : rets) {
-            if (ret != 0) {
-                return ret;
+                        [this]() -> int { return InstanceRecycler::recycle_partitions(); }),
+                task_wrapper([this]() -> int { return InstanceRecycler::recycle_tmp_rowsets(); }),
+                task_wrapper([this]() -> int { return InstanceRecycler::recycle_rowsets(); }),
+                task_wrapper([this]() -> int { return InstanceRecycler::recycle_packed_files(); }),
+                task_wrapper([this]() { return InstanceRecycler::abort_timeout_txn(); },
+                             [this]() { return InstanceRecycler::recycle_expired_txn_label(); }),
+                task_wrapper([this]() { return InstanceRecycler::recycle_copy_jobs(); }),
+                task_wrapper([this]() { return InstanceRecycler::recycle_stage(); }),
+                task_wrapper(
+                        [this]() { return InstanceRecycler::recycle_expired_stage_objects(); }),
+                task_wrapper([this]() { return InstanceRecycler::recycle_versions(); }),
+                task_wrapper([this]() { return InstanceRecycler::recycle_restore_jobs(); }),
+        };
+
+        // Mark all tasks as in-flight before submitting so counters stay consistent from the start.
+        const size_t n = state.funcs.size();
+        state.first_round_done.assign(n, false);
+        state.running.assign(n, true);
+        state.first_round_remaining = n;
+        state.active_tasks = n;
+        state.resubmission_stopped = !config::enable_recycler_resubmit_tasl;
+
+        for (size_t i = 0; i < n; ++i) {
+            submit_recycle_task(state, i);
+        }
+
+        const auto resubmit_interval = std::chrono::seconds(config::recycle_interval_seconds);
+        auto next_resubmit_time = steady_clock::now() + resubmit_interval;
+
+        std::unique_lock lock(state.mtx);
+        while (state.active_tasks > 0) {
+            // Once all first-round tasks are done (or resubmission is stopped), just wait for
+            // remaining in-flight tasks to finish without submitting any new ones.
+            if (state.resubmission_stopped || state.first_round_remaining == 0 || stopped()) {
+                state.resubmission_stopped = true;
+                state.cv.wait(lock, [&]() { return state.active_tasks == 0; });
+                break;
+            }
+            // Wait until all tasks finish or the next periodic resubmission time arrives.
+            if (state.cv.wait_until(lock, next_resubmit_time,
+                                    [&]() { return state.active_tasks == 0; })) {
+                break;
+            }
+            if (!state.resubmission_stopped && steady_clock::now() >= next_resubmit_time) {
+                lock.unlock();
+                resubmit_idle_recycle_tasks(state);
+                next_resubmit_time = steady_clock::now() + resubmit_interval;
+                lock.lock();
             }
         }
-        return finished ? 0 : -1;
+        return stopped() ? -1 : state.error_ret;
     } else {
         LOG(WARNING) << "invalid instance status: " << instance_info_.status()
                      << " instance_id=" << instance_id_;
