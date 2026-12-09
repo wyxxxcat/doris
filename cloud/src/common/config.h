@@ -30,10 +30,14 @@ CONF_Int32(brpc_idle_timeout_sec, "-1");
 CONF_String(hostname, "");
 CONF_String(fdb_cluster, "xxx:yyy@127.0.0.1:4500");
 CONF_String(fdb_cluster_file_path, "./conf/fdb.cluster");
+// Number of FoundationDB client network threads per client version.
+CONF_Int64(client_threads_per_version, "1");
+// Path to the client library to load when client_threads_per_version is greater than 1.
+CONF_String(external_client_library, "");
 CONF_Bool(enable_fdb_external_client_directory, "true");
 // The directory path of external foundationdb client library.
 // eg: /path/to/dir1:/path/to/dir2:...
-CONF_String(fdb_external_client_directory, "./lib/fdb/7.3.69/");
+CONF_String(fdb_external_client_directory, "");
 // Enable FDB locality-aware load balancing. When enabled, fdb_zone_id and fdb_dc_id
 // will be set on the database for better location-aware request routing.
 CONF_Bool(enable_fdb_locality_load_balance, "false");

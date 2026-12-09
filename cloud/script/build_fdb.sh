@@ -19,7 +19,7 @@
 set -e
 
 # Default values
-VERSION="7.1.55"
+VERSION="7.3.69"
 BUILD_DIR="./build_output"
 DOCKER_IMAGE="foundationdb/build:centos7-latest"
 REPO_URL="https://github.com/apple/foundationdb.git"
@@ -59,7 +59,7 @@ Usage: $0 [OPTIONS]
 Build FoundationDB using Docker.
 
 Options:
-    -v VERSION         FoundationDB version/tag to build (default: 7.1.55)
+    -v VERSION         FoundationDB version/tag to build (default: 7.3.69)
     -o BUILD_DIR       Output directory for build artifacts (default: ./build_output)
     -i DOCKER_IMAGE    Docker image to use (default: foundationdb/build:centos7-latest)
     -s SRC_DIR         Source directory (default: ./foundationdb)

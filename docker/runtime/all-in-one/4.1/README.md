@@ -367,10 +367,10 @@ a stand-in for the cloud regression pipelines, and the `docker()` suites in
 - **Memory.** Defaults are `FE_HEAP=1024m` and `mem_limit = 25%` per BE. A
   full cloud cluster is around 9 GB; give Docker Desktop 12 GB or more, and do
   not expect both topologies to fit side by side on a 16 GB VM.
-- **FoundationDB on arm64.** The upstream `foundationdb/foundationdb:7.1.x`
-  images are amd64 only, so on an Apple Silicon host `fdb` runs under
-  emulation. It is fine for this purpose; `FDB_IMAGE` / `FDB_PLATFORM` switch
-  it out. The meta-service links the 7.1 client, so stay on a 7.1 server.
+- **FoundationDB on arm64.** The default `FDB_PLATFORM=linux/amd64` runs
+  `fdb` under emulation on Apple Silicon. You can override `FDB_IMAGE` and
+  `FDB_PLATFORM`. The meta-service uses the 7.3 client and the compose
+  configuration defaults to a 7.3.69 server.
 - **Smoke test.** `compose/smoke-test.sh <multi-node|cloud> [image:tag]`
   brings the topology up under its own project name, subnet and host ports,
   checks replicas or compute groups and the vault, stream loads through the

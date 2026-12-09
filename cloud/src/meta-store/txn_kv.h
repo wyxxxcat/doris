@@ -21,6 +21,7 @@
 #include <foundationdb/fdb_c_options.g.h>
 #include <gtest/gtest_prod.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -545,7 +546,6 @@ public:
     }
 
 private:
-    std::shared_ptr<fdb::Network> network_;
     std::shared_ptr<fdb::Database> database_;
 };
 
@@ -588,18 +588,18 @@ public:
      */
     int init();
 
-    ~Database() {
-        if (db_ != nullptr) fdb_database_destroy(db_);
-    }
+    ~Database();
 
-    FDBDatabase* db() { return db_; };
+    FDBDatabase* next_database();
+    double get_client_thread_busyness() const;
 
     std::shared_ptr<Transaction> create_txn(FDBTransactionOption opt);
 
 private:
     std::shared_ptr<Network> network_;
     std::string cluster_file_path_;
-    FDBDatabase* db_ = nullptr;
+    std::vector<FDBDatabase*> databases_;
+    std::atomic<size_t> next_database_index_ {0};
     FDBDatabaseOption opt_;
 };
 

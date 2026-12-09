@@ -331,10 +331,21 @@ function clean_fdb() {
 }
 
 function install_fdb() {
-    if fdbcli --exec 'status' >/dev/null; then return; fi
-    wget -c -t3 -q https://github.com/apple/foundationdb/releases/download/7.1.23/foundationdb-clients_7.1.23-1_amd64.deb
-    wget -c -t3 -q https://github.com/apple/foundationdb/releases/download/7.1.23/foundationdb-server_7.1.23-1_amd64.deb
-    sudo dpkg -i foundationdb-clients_7.1.23-1_amd64.deb foundationdb-server_7.1.23-1_amd64.deb
+    local fdb_version="7.3.69"
+    local clients_pkg="foundationdb-clients_${fdb_version}-1_amd64.deb"
+    local server_pkg="foundationdb-server_${fdb_version}-1_amd64.deb"
+    local release_url="https://github.com/apple/foundationdb/releases/download/${fdb_version}"
+
+    if fdbcli --exec 'status' >/dev/null; then
+        if fdbcli --version | grep -Fq "(v${fdb_version})"; then
+            return 0
+        fi
+        echo "ERROR: a running FoundationDB installation uses a different client version. Expected ${fdb_version}."
+        return 1
+    fi
+    wget -c -t3 -q "${release_url}/${clients_pkg}" || return 1
+    wget -c -t3 -q "${release_url}/${server_pkg}" || return 1
+    sudo dpkg -i "${clients_pkg}" "${server_pkg}" || return 1
     # /usr/lib/foundationdb/fdbmonitor --daemonize
     fdbcli --exec 'configure storage_migration_type=aggressive; configure ssd'
     if fdbcli --exec 'status'; then

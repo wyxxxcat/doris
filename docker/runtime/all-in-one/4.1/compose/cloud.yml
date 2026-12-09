@@ -38,8 +38,8 @@
 #   CG_A cg_a  CG_B cg_b                            compute group names
 #   INSTANCE_ID 100001                              numeric; also the FEs' cluster_id
 #   S3_BUCKET doris  S3_AK / S3_SK minioadmin
-#   FDB_IMAGE foundationdb/foundationdb:7.1.23      amd64 only upstream: on an arm64
-#   FDB_PLATFORM linux/amd64                        host it runs under emulation
+#   FDB_IMAGE foundationdb/foundationdb:7.3.69      default server image
+#   FDB_PLATFORM linux/amd64                        use emulation on arm64 hosts
 #
 # Node addresses are pinned inside the private network, so a restarted
 # container keeps the identity Doris knows it by. From the host, use the
@@ -67,7 +67,7 @@ x-be: &be
 services:
   # ----------------------------------------------------- infrastructure ---
   fdb:
-    image: ${FDB_IMAGE:-foundationdb/foundationdb:7.1.23}
+    image: ${FDB_IMAGE:-foundationdb/foundationdb:7.3.69}
     platform: ${FDB_PLATFORM:-linux/amd64}
     environment:
       FDB_NETWORKING_MODE: container
@@ -84,7 +84,7 @@ services:
       start_period: 10s
 
   fdb-init:
-    image: ${FDB_IMAGE:-foundationdb/foundationdb:7.1.23}
+    image: ${FDB_IMAGE:-foundationdb/foundationdb:7.3.69}
     platform: ${FDB_PLATFORM:-linux/amd64}
     depends_on:
       fdb:
